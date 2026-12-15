@@ -75,9 +75,11 @@ interface AltScreenLike {
 /** patch 在 ScrollView 上的动态属性（收敛 as any 的类型逃逸） */
 interface PatchedScrollView {
   contentHeight: number;
+  scrollTop: number;
   updateLayout: (contentHeight: number, viewportHeight: number, requestRender: () => void) => void;
   __affixPatched?: boolean;
   __affixOrigUpdateLayout?: (contentHeight: number, viewportHeight: number, requestRender: () => void) => void;
+  __affixOrigScroll?: Record<string, (...args: any[]) => any>;
 }
 
 /** 吸顶条目标（render 时即时派生） */
@@ -433,6 +435,26 @@ export default function (pi: ExtensionAPI) {
     else if (!enabled && sv) unpatchTranscript(sv);
   }
 
+  /**
+   * 把吸顶条从 pi-tui 的「跨帧复用 renderCache」里摘掉。
+   *
+   * pi-tui 1.6+ 的全屏滚动快路径：纯滚动帧（contentChanged=false，requestViewRender）
+   * 会直接复用上一帧每个组件的 render 输出，不再调用 component.render()。
+   * 吸顶条的高度/内容是从 scrollTop 实时派生的（render 内 computeTarget），
+   * 被复用后会停在上一帧的高度 → 滚动时吸顶条不出现/不更新/不交回。
+   * 只删掉吸顶条自己的缓存项：其它组件照旧复用（保持滚动性能），
+   * 只有吸顶条每帧重新渲染。若未来 pi 没有 renderCache 结构，退回整帧重绘。
+   */
+  function evictBarFromRenderCache(): void {
+    const tui = capturedTui as any;
+    const cache = tui?.currentLayout?.renderCache;
+    if (cache && typeof cache.delete === "function") {
+      cache.delete(bar);
+    } else {
+      tui?.requestRender?.();
+    }
+  }
+
   /** hook ScrollView.updateLayout：布局每帧调用 → 内容变化即时感知（滚动由 render 派生） */
   function patchTranscript(sv: PatchedScrollView): void {
     const orig = sv.updateLayout.bind(sv);
@@ -446,11 +468,29 @@ export default function (pi: ExtensionAPI) {
         scheduleRebuild(); // 内容变化 → 重建区间表（节流）
       }
     };
+    // 滚动会改变吸顶条目标：滚轮/键盘/滚动条/搜索跳转最终都走 ScrollView 的这四个方法。
+    // 在滚动后立刻把吸顶条从上一帧的可复用缓存里摘掉，下一次（本次滚动触发的）
+    // 渲染帧就会重新调用 bar.render，同帧更新吸顶条。
+    sv.__affixOrigScroll = {};
+    for (const name of ["scrollTo", "scrollBy", "scrollToStart", "scrollToEnd"] as const) {
+      const fn = (sv as any)[name];
+      if (typeof fn !== "function") continue;
+      sv.__affixOrigScroll[name] = fn.bind(sv);
+      (sv as any)[name] = (...args: any[]) => {
+        const ret = sv.__affixOrigScroll![name]!(...args);
+        evictBarFromRenderCache();
+        return ret;
+      };
+    }
   }
 
   function unpatchTranscript(sv: PatchedScrollView | undefined): void {
     if (!sv || !sv.__affixPatched) return;
     sv.updateLayout = sv.__affixOrigUpdateLayout ?? sv.updateLayout;
+    for (const [name, fn] of Object.entries(sv.__affixOrigScroll ?? {})) {
+      (sv as any)[name] = fn;
+    }
+    delete sv.__affixOrigScroll;
     delete sv.__affixPatched;
     delete sv.__affixOrigUpdateLayout;
     lastContentHeight = undefined;
