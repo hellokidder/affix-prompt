@@ -47,7 +47,13 @@ import { homedir } from "node:os";
 import { UserMessageComponent, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { Text, VStack } from "@earendil-works/pi-tui";
 
-import { anchorActive, deriveNaturalTarget, type UserMsg } from "./state-machine.ts";
+import {
+  anchorActive,
+  deriveNaturalTarget,
+  pinHeightCap,
+  resolveSwitchTarget,
+  type UserMsg,
+} from "./state-machine.ts";
 
 const STATE_FILE = join(homedir(), ".pi", "agent", "affix-prompt.json");
 const CAPTURE_WIDGET_KEY = "__affix_prompt_capture";
@@ -107,18 +113,14 @@ function loadState(): AffixState {
     const parsed = JSON.parse(readFileSync(STATE_FILE, "utf8")) as Partial<AffixState> & { mode?: string };
     // 旧格式兼容（v0.0.x 的 mode 字段）：oneline → maxRows=1，natural → 0
     const legacyOneline = parsed.mode === "oneline";
-    // v0.1.0 的 maxRows 语义是「pin 总行数（含 pad）」，新语义是「内容行数」——
-    // 迁移 = 旧值 − 2（旧 3 行气泡 → 1 行内容；旧 5 → 3 内容 + 2 pad = 同视觉）
-    const legacyMaxRows = typeof parsed.maxRows === "number" ? parsed.maxRows : 0;
+    // v1.0.0 起 maxRows 已是「内容行数」语义，直接使用；旧版每次加载都重复 −2 会让
+    // 配置漂移（maxrows 3 重启一次变 1）。只有完全没有 maxRows 的 mode 旧格式才迁移。
+    const hasMaxRows = typeof parsed.maxRows === "number" && Number.isFinite(parsed.maxRows);
+    const parsedMaxRows = hasMaxRows ? Math.max(0, Math.floor(parsed.maxRows as number)) : 0;
     return {
       // 手改配置写 "off"/0 等非布尔值时按关闭处理，而不是误当成开启
       enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : true,
-      maxRows:
-        legacyOneline
-          ? 1
-          : legacyMaxRows > 0
-            ? Math.max(1, Math.floor(legacyMaxRows) - 2)
-            : 0,
+      maxRows: hasMaxRows ? parsedMaxRows : legacyOneline ? 1 : 0,
     };
   } catch {
     return { enabled: true, maxRows: 0 };
@@ -136,6 +138,44 @@ function saveState(state: AffixState): void {
     /* 写失败不阻塞 */
   }
 }
+
+/**
+ * Herdr.app 的终端网格四周有 terminal_padding（默认布局 main / main-plus 为
+ * [6, 18] 像素，约 1 行高）。全屏 alternate screen 上，Herdr 会把首行单元格的
+ * 背景色向顶部 padding 延伸（padding_runs）。对 pi 的吸顶条来说，如果首行是
+ * UserMessageComponent 的 padTop（整行 userMessageBg），Herdr 会把它再向上
+ * 延伸一行，导致吸顶气泡看起来「上方多出一条空白、文字整体下沉」。
+ *
+ * 不能简单把首行 padTop 去掉（高度 -1）：Herdr 的 padding_runs 只把顶部色带
+ * 画到首行左右两侧的 padding 上，后续行左右两侧仍是暗色，会在吸顶条左下/右下
+ * 留下一个缺角（notch）。这里改为让首行背景不是「整行单一非底色」：把空白的
+ * padTop 行拆成左右两段肉眼不可分辨的相近色（RGB 差 1）。Herdr 的
+ * padding_edge_band 会认为首行非均匀 → 不向 padding 延伸颜色，于是整个吸顶条
+ * 与其他终端行一样留在网格内、四周保留 Herdr 统一的暗色 padding，不再有缺角；
+ * 同时保持普通终端下的完整 3 行气泡（padTop + 内容 + padBottom）和原有高度。
+ */
+function detectHerdrTopPadRow(): boolean {
+  if (!process.env.HC_TERMINAL_ID && !process.env.HC_TERMINAL_SOCKET) return false;
+  try {
+    const appHome = process.env.HERDR_APP_HOME || join(homedir(), ".config", "herdr-app");
+    const shared = JSON.parse(readFileSync(join(appHome, "shared.json"), "utf8")) as {
+      layout?: unknown;
+    };
+    const layoutName =
+      typeof shared.layout === "string" && /^[\w.-]+$/.test(shared.layout) ? shared.layout : "main";
+    const layout = JSON.parse(
+      readFileSync(join(appHome, "layouts", `${layoutName}.json`), "utf8"),
+    ) as { terminal_padding?: unknown };
+    if (!Array.isArray(layout.terminal_padding)) return true; // 继承 Herdr 默认 [6, 18]
+    const py = Number(layout.terminal_padding[1] ?? 0);
+    return !Number.isFinite(py) || py >= 8;
+  } catch {
+    // 读不到配置时按 Herdr 默认布局处理（有 18px 纵向 padding）
+    return true;
+  }
+}
+
+const HERDR_TOP_PAD_ROW = detectHerdrTopPadRow();
 
 /**
  * 吸顶条组件。内容在 render 时即时派生（computeTarget 读当前 scrollTop + 状态机）。
@@ -188,6 +228,47 @@ class AffixPromptBar {
     } catch {
       return "";
     }
+  }
+
+  /**
+   * Herdr 下把吸顶条首行（空白 padTop）改成左右两段相邻色（RGB 差 1）的整宽行：
+   * 视觉上仍是完整 userMessageBg，但颜色不满足 Herdr padding_runs 的「整行同色」
+   * 条件，避免它向 terminal_padding 延伸出一侧缺角的多色带。
+   */
+  private herdrTwoTonePadLine(width: number): string | undefined {
+    const ui = this.getUi();
+    if (!ui || width < 8) return undefined;
+    let bg: string;
+    try {
+      bg = ui.theme.getBgAnsi("userMessageBg");
+    } catch {
+      return undefined;
+    }
+    let r: number;
+    let g: number;
+    let b: number;
+    const m = /\x1b\[48;2;(\d+);(\d+);(\d+)m/.exec(bg);
+    if (m) {
+      r = Number(m[1]);
+      g = Number(m[2]);
+      b = Number(m[3]);
+    } else {
+      // 非 truecolor 模式（256 色）下 getBgAnsi 不是 48;2;r;g;b：
+      // 从主题解析后的颜色表取 hex，再自行拼 24-bit 背景（Herdr 支持 truecolor）。
+      const hex = (ui.theme as any).colors?.userMessageBg;
+      const hm =
+        typeof hex === "string" ? /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex) : null;
+      if (!hm) return undefined;
+      r = parseInt(hm[1], 16);
+      g = parseInt(hm[2], 16);
+      b = parseInt(hm[3], 16);
+      bg = `\x1b[48;2;${r};${g};${b}m`;
+    }
+    const r2 = r < 255 ? r + 1 : r - 1;
+    const bg2 = `\x1b[48;2;${r2};${g};${b}m`;
+    const left = Math.floor(width / 2);
+    const right = width - left;
+    return `${bg}${" ".repeat(left)}${bg2}${" ".repeat(right)}\x1b[49m`;
   }
 
   render(width: number): string[] {
@@ -256,6 +337,12 @@ class AffixPromptBar {
         // 自然模式剥落是中间切片（滚动热路径每帧重建），直接跳过正则匹配。
         if (lastIsFinal && lines.length > 0) {
           lines[lines.length - 1] = lines[lines.length - 1].replace(ZONE_SUFFIX_RE, "");
+        }
+        // Herdr 下把首行 padTop 改成两段近似同色，阻止 Herdr 把整行背景延伸进
+        // terminal_padding 造成缺角（见 detectHerdrTopPadRow / herdrTwoTonePadLine）
+        if (HERDR_TOP_PAD_ROW && lines.length > 0) {
+          const padLine = this.herdrTwoTonePadLine(cw);
+          if (padLine !== undefined) lines[0] = padLine;
         }
         this.cacheCw = cw;
         this.cacheHeight = target.height;
@@ -402,8 +489,17 @@ export default function (pi: ExtensionAPI) {
     // /reload 后是新 bar 对象：从旧吸顶条（BAR_MARK 标记）继承「上一帧实际渲染高度」，
     // 让补偿基准（delta = target − renderedHeight）跨 reload 连续，避免内容跳动
     const oldBar = barIdx >= 0 ? (entries[barIdx].component as any) : undefined;
-    if (oldBar && oldBar !== bar && typeof oldBar.renderedHeight === "number") {
-      bar.renderedHeight = oldBar.renderedHeight;
+    if (oldBar && oldBar !== bar) {
+      if (typeof oldBar.renderedHeight === "number") bar.renderedHeight = oldBar.renderedHeight;
+      // 继承上一帧宽度基准：新实例 session_start 可立刻用正确宽度 rebuildIndex，
+      // 不必等 120–400ms 的重建定时器（reload 中间帧不会先空一帧/错位）。
+      if (typeof oldBar.lastWidth === "number" && oldBar.lastWidth > 0) {
+        bar.lastWidth = oldBar.lastWidth;
+      }
+      // 新实例首帧 lastActive=-1 且 active=0，会被误判为一次「切到无吸顶」的
+      // 切换帧并补偿 -oldHeight，把 scrollTop 推离底部/破坏 followEnd。
+      // 旧 bar 已被替换成新实例，这里不做伪补偿；随后的 rebuildIndex 会锚定 active。
+      lastActive = active;
     }
 
     const newEntries: StackEntryLike[] = [];
@@ -453,6 +549,32 @@ export default function (pi: ExtensionAPI) {
     } else {
       tui?.requestRender?.();
     }
+  }
+
+  /**
+   * 切换帧内 computeTarget 会调用 sv.scrollTo 补偿；此时 doRender 还没把
+   * this.currentLayout 换成当前帧（仍是上一帧），上面的 evictBarFromRenderCache 只能删到
+   * 旧缓存，当前帧新建的 renderCache 里仍留着旧的 bar 输出。下一帧走复用快路径时就不会
+   * 再调用 bar.render/computeTarget，导致状态机停在旧 active 上（吸顶条与滚动位置脱节、
+   * 重复显示、交回后冻结）。在 doRender 结束后的 nextTick 把 bar 从新缓存的 renderCache
+   * 摘掉并请求一帧，让下一帧按补偿后的 scrollTop 重新派生（大跳级联也靠这一帧继续步进）。
+   */
+  let barRecomputeScheduled = false;
+  function scheduleBarRecompute(): void {
+    if (barRecomputeScheduled) return;
+    barRecomputeScheduled = true;
+    process.nextTick(() => {
+      barRecomputeScheduled = false;
+      const tui = capturedTui as any;
+      const cache = tui?.currentLayout?.renderCache;
+      if (cache && typeof cache.delete === "function") {
+        cache.delete(bar);
+        if (typeof tui.requestViewRender === "function") tui.requestViewRender();
+        else tui.requestRender?.();
+      } else {
+        tui?.requestRender?.();
+      }
+    });
   }
 
   /** hook ScrollView.updateLayout：布局每帧调用 → 内容变化即时感知（滚动由 render 派生） */
@@ -578,7 +700,13 @@ export default function (pi: ExtensionAPI) {
       const st = typeof sv.scrollTop === "number" ? sv.scrollTop : 0;
       active = anchorActive(st, newIndex);
       lastActive = active;
-      takeoverDrop = 0;
+      // 冷启动/重置后直接锚定到 active：同步补上「交回迟滞」——上次前进接管时上一条
+      // 消息的 pin 高度（= 该消息的 cap）。否则 takeoverDrop=0 时交回补偿会把
+      // scrollTop 推过当前消息 start，下一帧立刻反向接管（跳变/吸顶条错乱）。
+      takeoverDrop =
+        active >= 2 && active <= newIndex.length
+          ? pinHeightCap(newIndex[active - 2], sv.viewportHeight ?? 0, bar.renderedHeight, maxRows)
+          : 0;
     }
     dlog(
       `rebuild width=${width} total=${offset} contentHeight=${sv.contentHeight} msgs=${newIndex.length} active=${active}`,
@@ -595,40 +723,50 @@ export default function (pi: ExtensionAPI) {
   function computeTarget(sv: any): BarTarget {
     const st = typeof sv.scrollTop === "number" ? sv.scrollTop : 0;
     const viewportHeight = sv.viewportHeight ?? 0;
+    const renderedHeight = bar.renderedHeight;
 
-    const { active: nextActive, height } = deriveNaturalTarget(
+    const derived = deriveNaturalTarget(
       st,
       viewportHeight,
-      bar.renderedHeight,
+      renderedHeight,
       msgIndex,
       active,
       takeoverDrop,
       maxRows,
     );
+    const nextActive = derived.active;
+    let height = derived.height;
     const switched = nextActive !== lastActive; // 与上一帧比较（补偿触发条件）
     active = nextActive;
 
-    let target: BarTarget = NONE_TARGET;
-    if (nextActive >= 1 && nextActive <= msgIndex.length && height > 0) {
-      target = { mode: "active", height, comp: msgIndex[nextActive - 1].comp };
-    }
-
     // —— 防御性补偿（正常路径 h 连续无跳变；大跳级联/内容变化时兜底）——
     if (switched) {
-      const delta = target.height - bar.renderedHeight;
-      if (delta !== 0 && typeof sv.scrollTo === "function") {
-        sv.scrollTo(st + delta);
+      const targetMsg =
+        nextActive >= 1 && nextActive <= msgIndex.length ? msgIndex[nextActive - 1] : undefined;
+      // 切换帧用固定点求解：补偿 scrollTop 后 pin 高度必须仍等于稳定的 cap/0，
+      // 否则下一帧高度又变（内容跳变）或交回补偿越界触发反向接管（乒乓/重复）。
+      const resolved = resolveSwitchTarget(st, renderedHeight, targetMsg, viewportHeight, maxRows);
+      height = resolved.height;
+      const delta = height - renderedHeight;
+      if (resolved.scrollTop !== st && typeof sv.scrollTo === "function") {
+        sv.scrollTo(resolved.scrollTop);
       }
       // 前进接管：记录 pin 跳变幅度（= 接管前 pin 高，实际渲染值）供交回迟滞。
       // 用相对量而非绝对位置：msgIndex 重建后消息 start 会偏移，
       // 绝对位置迟滞立即失效 → 交回无迟滞 → 弹回接管点 → 乒乓（抽搐/滚动失效）
       if (nextActive > lastActive && nextActive >= 2) {
-        takeoverDrop = bar.renderedHeight;
+        takeoverDrop = renderedHeight;
       }
+      scheduleBarRecompute();
       dlog(
-        `active ${lastActive} -> ${nextActive} h=${target.height} Δ=${delta}${delta !== 0 ? " compensated" : ""} scrollTop=${st}->${sv.scrollTop} viewport=${viewportHeight} maxRows=${maxRows} takeoverDrop=${takeoverDrop}`,
+        `active ${lastActive} -> ${nextActive} h=${height} Δ=${delta}${delta !== 0 ? " compensated" : ""} scrollTop=${st}->${sv.scrollTop} viewport=${viewportHeight} maxRows=${maxRows} takeoverDrop=${takeoverDrop}`,
       );
       lastActive = nextActive;
+    }
+
+    let target: BarTarget = NONE_TARGET;
+    if (nextActive >= 1 && nextActive <= msgIndex.length && height > 0) {
+      target = { mode: "active", height, comp: msgIndex[nextActive - 1].comp };
     }
     return target;
   }
@@ -637,6 +775,10 @@ export default function (pi: ExtensionAPI) {
     ui = ctx.ui;
     captureTui(ctx.ui);
     ensureBarInLayout();
+    // reload / 已有对话重启：session_start 前 pi 已重建 chat 容器（beforeSessionStart ->
+    // rebuildChatFromMessages），此处立刻重建区间表并锚定 active，避免首帧空吸顶条和
+    // 伪切换补偿；首次冷启动时宽度尚未就绪会安全返回，由定时器/updateLayout 补建。
+    if (enabled) rebuildIndex();
     if (!timer) {
       timer = setInterval(() => {
         // 运行期 tui-mode 切换（regular→fullscreen）自愈：补挂吸顶条 + 补 patch。

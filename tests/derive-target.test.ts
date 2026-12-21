@@ -17,6 +17,8 @@ import {
   anchorActive,
   deriveNaturalTarget,
   MIN_TRANSCRIPT_ROWS,
+  pinHeightCap,
+  resolveSwitchTarget,
   type UserMsg,
 } from "../state-machine.ts";
 
@@ -456,4 +458,78 @@ test("回归: disable→enable 补偿基准从 0 起算（曾修 bug）", () => 
   // 若 disable 时没重置（残留旧基准 8），会跳
   const stale = st0 + (h - 8) + (row - h);
   assert.notEqual(stale, before);
+});
+
+// ---------- 切换帧固定点求解（resolveSwitchTarget / pinHeightCap） ----------
+
+test("pinHeightCap: 取消息高度 / maxRows+2 / 怪物封顶的最小值", () => {
+  const msg = msgs([[0, 20]])[0];
+  assert.equal(pinHeightCap(msg, 40, 0, 0), 20);
+  assert.equal(pinHeightCap(msg, 40, 0, 3), 5);
+  assert.equal(pinHeightCap(msg, 10, 0, 100), 8); // 怪物封顶 totalSpace−2
+  assert.equal(pinHeightCap(msg, 10, 2, 100), 10); // totalSpace = 12 → 10
+});
+
+test("resolveSwitchTarget: 前进接管边界 h=0，补偿后与下一帧 derive 一致", () => {
+  const msgB = { start: 20, end: 28, comp: {} };
+  const renderedHeight = 8; // 接管前 msg1 满高
+  const r = resolveSwitchTarget(20, renderedHeight, msgB, VIEWPORT, 0);
+  assert.equal(r.height, 0);
+  assert.equal(r.scrollTop, 12); // 20 + (0 − 8)
+  // 下一帧 derive（active=2，takeoverDrop=8）仍为 active=2、h=0，不回退
+  const next = deriveNaturalTarget(r.scrollTop, VIEWPORT, 0, INDEX, 2, 8);
+  assert.deepEqual(next, { active: 2, height: 0 });
+});
+
+test("resolveSwitchTarget: 大步跳落到新消息内部 → 直接满高吸顶（固定点=cap）", () => {
+  const msgB = { start: 20, end: 28, comp: {} };
+  const r = resolveSwitchTarget(30, 8, msgB, VIEWPORT, 0);
+  assert.equal(r.height, 8); // cap
+  assert.equal(r.scrollTop, 30); // 30 + (8 − 8)
+  const next = deriveNaturalTarget(r.scrollTop, VIEWPORT, 8, INDEX, 2, 8);
+  assert.deepEqual(next, { active: 2, height: 8 });
+});
+
+test("resolveSwitchTarget: 交回时部分剥落 → 固定点取满高/cap，不再下帧二次跳变", () => {
+  // 上一条 msg1 [5,13) H=8；交回发生在 st=11（st−rendered=11 > start=5）
+  const msgA = { start: 5, end: 13, comp: {} };
+  const r = resolveSwitchTarget(11, 0, msgA, VIEWPORT, 0);
+  assert.equal(r.height, 8); // 直接稳定在 cap（而不是旧逻辑的 6 → 下帧 8）
+  assert.equal(r.scrollTop, 19); // 11 + 8
+  // 若 takeoverDrop=8 且交回点在阈值内（st=11 < 20−8=12），补偿后不应越过 20 触发反向接管
+  const next = deriveNaturalTarget(r.scrollTop, VIEWPORT, 8, INDEX, 1, 8);
+  assert.deepEqual(next, { active: 1, height: 8 });
+});
+
+test("resolveSwitchTarget: maxRows 缩略模式固定点封顶在 maxRows+2", () => {
+  const msgA = { start: 5, end: 13, comp: {} };
+  const r = resolveSwitchTarget(11, 0, msgA, VIEWPORT, 3);
+  assert.equal(r.height, 5); // maxRows 3 + 2 pad
+  assert.equal(r.scrollTop, 16);
+  const next = deriveNaturalTarget(r.scrollTop, VIEWPORT, 5, INDEX, 1, 8, 3);
+  assert.equal(next.active, 1);
+  assert.equal(next.height, 5);
+});
+
+test("resolveSwitchTarget: st−rendered <= start 时稳定解为 0；无目标消息时补偿到 0", () => {
+  const msgA = { start: 5, end: 13, comp: {} };
+  const r = resolveSwitchTarget(5, 8, msgA, VIEWPORT, 0);
+  assert.equal(r.height, 0);
+  assert.equal(r.scrollTop, 0); // 5 + (0 − 8) → clamp 0
+  const none = resolveSwitchTarget(30, 8, undefined, VIEWPORT, 0);
+  assert.deepEqual(none, { height: 0, scrollTop: 22 });
+});
+
+test("回归: 冷启动锚定后交回迟滞不为 0（旧 bug：交回补偿越界触发反向接管/重复）", () => {
+  // 模拟冷启动停在 msg3（INDEX[2] start=35, H=10），takeoverDrop 应按上一条 msg2
+  // （INDEX[1] start=20, H=8）的 cap=8 初始化
+  const prevCap = pinHeightCap(INDEX[1], VIEWPORT, 0, 0);
+  assert.equal(prevCap, 8);
+  // 交回阈值 = 35 − 8 = 27；st=26 交回到 msg2，补偿后应落在 35 之前
+  const r = resolveSwitchTarget(26, 0, INDEX[1], VIEWPORT, 0);
+  assert.equal(r.height, 8);
+  assert.equal(r.scrollTop, 34); // 26 + 8 < 35
+  const next = deriveNaturalTarget(r.scrollTop, VIEWPORT, 8, INDEX, 2, prevCap);
+  assert.equal(next.active, 2); // 不回弹到 msg3
+  assert.equal(next.height, 8);
 });

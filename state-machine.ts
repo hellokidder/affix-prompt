@@ -26,6 +26,54 @@ export interface UserMsg<T = unknown> {
 /** 怪物 prompt 封顶时给 transcript 保底的行数 */
 export const MIN_TRANSCRIPT_ROWS = 2;
 
+/**
+ * 单条消息作为吸顶条时的最大可行高度（纯函数）：消息自身高度 × maxRows 限高 ×
+ * 怪物封顶（总空间 − 保底行数）三者取最小。
+ * 供 deriveNaturalTarget 与切换帧固定点求解（resolveSwitchTarget）共用，保证同一套高度规则。
+ */
+export function pinHeightCap(
+  msg: UserMsg,
+  viewportHeight: number,
+  renderedHeight: number,
+  maxRows = 0,
+): number {
+  let h = msg.end - msg.start;
+  // 缩略限高：maxRows 是内容行数上限，pin 总行数 = 内容 + 上下 pad = maxRows + 2
+  if (maxRows > 0) h = Math.min(h, maxRows + 2);
+  // 怪物 prompt 保护（与当前 h 无关 → 稳定，不会自指振荡）
+  const totalSpace = viewportHeight + renderedHeight;
+  h = Math.max(0, Math.min(h, totalSpace - MIN_TRANSCRIPT_ROWS));
+  return Math.floor(h);
+}
+
+/**
+ * 切换帧（active 变化）的稳定目标（纯函数）。
+ *
+ * 切换时为了保持内容位置连续，需要补偿 scrollTop：
+ *   st' = st + (h - renderedHeight)
+ * 但 pin 高度 h 本身由 scrollTop 派生（h = clamp(st' − start, 0, cap)），
+ * 直接代入旧 h 会在下一帧得到不同的 h → 内容再跳一次 / 交回越界触发反向接管。
+ * 解固定点 h = clamp(st + h − renderedHeight − start, 0, cap)：
+ *   - 当 st − renderedHeight <= start 时唯一稳定解为 h = 0；
+ *   - 当 st − renderedHeight >  start 时唯一稳定解为 h = cap（满高/封顶）。
+ * 返回补偿后的 scrollTop 与对应稳定高度（均与下一帧 derive 结果一致）。
+ */
+export function resolveSwitchTarget(
+  st: number,
+  renderedHeight: number,
+  msg: UserMsg | undefined,
+  viewportHeight: number,
+  maxRows = 0,
+): { height: number; scrollTop: number } {
+  if (!msg) {
+    // 切到无吸顶（active = 0）：pin 高度必然为 0
+    return { height: 0, scrollTop: Math.max(0, st - renderedHeight) };
+  }
+  const cap = pinHeightCap(msg, viewportHeight, renderedHeight, maxRows);
+  const height = st - renderedHeight > msg.start ? cap : 0;
+  return { height, scrollTop: Math.max(0, st + height - renderedHeight) };
+}
+
 interface NaturalDerive {
   active: number;
   height: number;
@@ -97,15 +145,8 @@ export function deriveNaturalTarget(
   let height = 0;
   if (nextActive >= 1 && nextActive <= index.length) {
     const msg = index[nextActive - 1];
-    const H = msg.end - msg.start;
-    let h = Math.max(0, Math.min(st - msg.start, H)); // 剥落/吸顶
-    // 缩略限高：maxRows 是内容行数上限，pin 总行数 = 内容 + 上下 pad = maxRows + 2
-    // （用户配置的 maxRows 语义 = 能看到几行内容；后台完成 +2）
-    if (maxRows > 0) h = Math.min(h, maxRows + 2);
-    // 怪物 prompt 保护（与当前 h 无关 → 稳定，不会自指振荡）
-    const totalSpace = viewportHeight + renderedHeight;
-    h = Math.max(0, Math.min(h, totalSpace - MIN_TRANSCRIPT_ROWS));
-    height = Math.floor(h);
+    const cap = pinHeightCap(msg, viewportHeight, renderedHeight, maxRows);
+    height = Math.floor(Math.max(0, Math.min(st - msg.start, cap))); // 剥落/吸顶
   }
   return { active: nextActive, height };
 }
